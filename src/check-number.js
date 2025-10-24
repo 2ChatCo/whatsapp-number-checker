@@ -68,7 +68,7 @@ async function main() {
     let outputWriter        = null;
 
     if (!fs.existsSync(args.out)) {
-        outputWriter = csvWriter({ headers: ["phone_number", "on_whatsapp", "json_number_information", "json_whatsapp_information"]});
+        outputWriter = csvWriter({ headers: ["phone_number", "place_name", "on_whatsapp", "json_number_information", "json_whatsapp_information"]});
     }
     else {
         outputWriter = csvWriter({sendHeaders: false});
@@ -80,13 +80,15 @@ async function main() {
 
             //
             // column 0 must always be the phone number
+            // column 1 optionally holds a place name or owner label
             //
-            const phoneNumber = row[0];
+            const phoneNumber = (row[0] || '').trim();
+            const placeName = (row[1] || '').trim();
             
             if (!phoneNumber)
                 return;
 
-            numbersToCheck.push(phoneNumber);
+            numbersToCheck.push({ phoneNumber, placeName });
         })
         .on('end', async () => {
             try {
@@ -94,8 +96,8 @@ async function main() {
                 
                 outputWriter.pipe(fs.createWriteStream(args.out, { flags: 'a' }));
 
-                for (const index in numbersToCheck) {
-                    verifyNumberAndSave(numbersToCheck[index], outputWriter);
+                for (const item of numbersToCheck) {
+                    await verifyNumberAndSave(item.phoneNumber, item.placeName, outputWriter);
 
                     //
                     // we wait 5 seconds to respect the API limits or the request will fail
@@ -113,59 +115,73 @@ async function main() {
         }); 
 }
 
-function verifyNumberAndSave(numberToVerify, csvWriter) {
-    console.log(`Trying to verify number=[${numberToVerify}] using source=[${args.number}]`);
+async function verifyNumberAndSave(numberToVerify, placeName, csvWriter, attempt = 1) {
+    console.log(`Trying to verify number=[${numberToVerify}] (place=[${placeName || ''}]) using source=[${args.number}]`);
 
-    var config = {
+    const config = {
         method: 'GET',
         url:    `https://api.p.2chat.io/open/whatsapp/check-number/${args.number}/${numberToVerify}`,
-        headers: { 
+        headers: {
             'X-User-API-Key': process.env.API_KEY,
             'User-Agent': '2Chat Bulk Verifier'
         }
     };
 
-    axios(config)
-        .then(function (response) {
-            try {
-                const result = response.data;
+    try {
+        const response = await axios(config);
+        const result = response.data;
 
-                console.log(`${numberToVerify}:`, result);
-                
-                csvWriter.write({
-                    phone_number: numberToVerify,
-                    on_whatsapp: result?.on_whatsapp,
-                    json_number_information: JSON.stringify(result?.number),
-                    json_whatsapp_information: JSON.stringify(result?.whatsapp_info),
-                });
-            }
-            catch (e) {
-                console.log(e);
-            }
-        })
-        .catch(function (error) {
-            try {
-                if (!error?.response) {
-                    console.error(e);    
-                }
-                else {
-                    console.error(`API error: status=[${error.response?.status}] reason=[${error.response?.statusText}]:`, error.response?.data);
-                    
-                    //
-                    // Fatal errors
-                    //
-                    if (error.response.status === 401 || error.response.status === 402 || error.response.status === 404) {
-                        process.exit(-1);
-                    }
+        console.log(`${numberToVerify}:`, result);
 
-                    console.log(`Checking number=${numberToVerify} failed. Please retry later.`)
-                }
-            }
-            catch (e) {
-                console.error(e);
-            }
-            
+        csvWriter.write({
+            phone_number: numberToVerify,
+            place_name: placeName || '',
+            on_whatsapp: result?.on_whatsapp,
+            json_number_information: JSON.stringify(result?.number),
+            json_whatsapp_information: JSON.stringify(result?.whatsapp_info),
         });
+    } catch (error) {
+        try {
+            const status = error?.response?.status;
+            if (!status) {
+                console.error(error);
+            } else {
+                console.error(`API error: status=[${status}] reason=[${error.response?.statusText}] :`, error.response?.data);
+
+                // Fatal errors
+                if (status === 401 || status === 402 || status === 404) {
+                    process.exit(-1);
+                }
+
+                // Busy / rate-limited: backoff and retry up to 3 times
+                if (status === 486 || status === 429) {
+                    const backoffMs = 15000 * attempt; // 15s, 30s, 45s
+                    console.log(`Source busy/rate-limited (status=${status}). Waiting ${Math.floor(backoffMs / 1000)}s and retrying (attempt ${attempt}/3)...`);
+                    await sleep(backoffMs);
+                    if (attempt < 3) {
+                        return await verifyNumberAndSave(numberToVerify, placeName, csvWriter, attempt + 1);
+                    }
+                }
+
+                console.log(`Checking number=${numberToVerify} failed after ${attempt} attempt(s).`);
+            }
+        } catch (e) {
+            console.error(e);
+        }
+
+        // Write an empty row to preserve input-output mapping
+        try {
+            csvWriter.write({
+                phone_number: numberToVerify,
+                place_name: placeName || '',
+                on_whatsapp: '',
+                json_number_information: '',
+                json_whatsapp_information: '',
+            });
+        } catch (e) {
+            console.error(e);
+        }
+    }
 }
 
 main();
